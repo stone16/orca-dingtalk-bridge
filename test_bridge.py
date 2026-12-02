@@ -300,29 +300,34 @@ class CommandTests(unittest.TestCase):
 
 
 class ReadmeTests(unittest.TestCase):
-    def test_chinese_readme_lists_every_error_and_setting(self):
+    def test_readmes_list_every_error_and_setting(self):
         source = BRIDGE.read_text(encoding="utf-8")
-        readme = BRIDGE.with_name("README.zh-CN.md").read_text(encoding="utf-8")
         errors = [node.args[0].value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
                   and getattr(node.func, "id", None) in {"BridgeError", "OrcaRejected"}]
         errors += re.findall(r'"Bridge error: ([^"{]+)"', source)
         settings = re.findall(r'"((?:DINGTALK|DWS|ORCA)_[A-Z_]+)"', source)
         self.assertGreater(len(errors), 10)
-        for text in errors + settings:
-            with self.subTest(text=text):
-                self.assertTrue(text in readme, f"README.zh-CN.md does not mention: {text}")
+        for filename in ("README.md", "README.zh-CN.md"):
+            readme = BRIDGE.with_name(filename).read_text(encoding="utf-8")
+            for text in errors + settings:
+                with self.subTest(filename=filename, text=text):
+                    self.assertIn(text, readme)
 
-    def test_chinese_troubleshooting_errors_exist_in_bridge(self):
+    def test_troubleshooting_errors_exist_in_bridge(self):
         source = BRIDGE.read_text(encoding="utf-8")
-        readme = BRIDGE.with_name("README.zh-CN.md").read_text(encoding="utf-8")
-        troubleshooting = readme.split("## 排错", 1)[1].split("### 没有报错", 1)[0]
-        errors = re.findall(r"^\| `([^`]+)` \|", troubleshooting, re.MULTILINE)
         bridge_errors = [node.args[0].value for node in ast.walk(ast.parse(source))
                          if isinstance(node, ast.Call)
                          and getattr(node.func, "id", None) in {"BridgeError", "OrcaRejected"}
                          and isinstance(node.args[0], ast.Constant)]
         bridge_errors += re.findall(r'"Bridge error: ([^"{]+)"', source)
-        self.assertGreater(len(errors), 10)
-        for text in errors:
-            with self.subTest(text=text):
-                self.assertIn(text, bridge_errors, f"README.zh-CN.md lists removed error: {text}")
+        for filename, start, end in (
+            ("README.md", "## Troubleshooting", "### No error"),
+            ("README.zh-CN.md", "## 排错", "### 没有报错"),
+        ):
+            readme = BRIDGE.with_name(filename).read_text(encoding="utf-8")
+            troubleshooting = readme.split(start, 1)[1].split(end, 1)[0]
+            errors = re.findall(r"^\| `([^`]+)` \|", troubleshooting, re.MULTILINE)
+            self.assertGreater(len(errors), 10)
+            for text in errors:
+                with self.subTest(filename=filename, text=text):
+                    self.assertIn(text, bridge_errors, f"{filename} lists removed error: {text}")
