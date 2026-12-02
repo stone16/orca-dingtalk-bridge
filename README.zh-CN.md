@@ -123,7 +123,7 @@ export ORCA_BRIDGE_BOT='your-bot-name'
 python3 bridge.py start 'your-unified-app-id'
 ```
 
-`ORCA_BRIDGE_BOT` 在实际使用中必填：未设置时默认回落到 `Sto`（作者本人的 bot 名）。请始终通过 `python3 bridge.py start` 启动，确保 `dws` 与 `bridge.py` 同时套用同一份白名单。
+`ORCA_BRIDGE_BOT` 在实际使用中必填：未设置时默认回落到 `Sto`（作者本人的 bot 名）。请始终通过 `python3 bridge.py start '<unifiedAppId>'` 启动，确保 `dws` 与 `bridge.py` 同时套用同一份白名单。
 
 **完成标准**：终端未出现 `Bridge error:`，进程常驻前台并由 `dws` 维持 Stream 连接。按 `Ctrl-C` 可停止。
 
@@ -135,7 +135,7 @@ python3 bridge.py start 'your-unified-app-id'
 
 ## 配置
 
-所有配置均通过环境变量在启动前传入。修改任一变量后，需在终端按 `Ctrl-C` 停掉进程并重新执行 `python3 bridge.py start`。
+所有配置均通过环境变量在启动前传入。修改任一变量后，需在终端按 `Ctrl-C` 停掉进程并重新执行 `python3 bridge.py start '<unifiedAppId>'`。
 
 | 变量 | 必填 | 默认值 | 说明 |
 |---|---|---|---|
@@ -172,7 +172,7 @@ python3 bridge.py start 'your-unified-app-id'
 
 Orca 采用异步问答机制：`bridge.py` 通过 `orca orchestration send` 投递问题并拿到请求 ID，随后只轮询启动桥接那个终端的邮箱（`orca orchestration inbox`），按请求 ID 取回回复。文件排他锁保证同一时刻只处理一条消息；等待期间新进来的消息会直接拒收，不会转给 bot。
 
-单次等待上限为 `ORCA_BRIDGE_TIMEOUT` 秒（默认 `300`）。本地实测 61 次 Orca bot 回复里，中位耗时 68 秒，其中 17 次超过 120 秒。修改 `ORCA_BRIDGE_TIMEOUT` 需在 `python3 bridge.py start` 之前导出，并重启桥接进程生效。若在超时窗口内未拿到回复，按以下三种情况处理：
+单次等待上限为 `ORCA_BRIDGE_TIMEOUT` 秒（默认 `300`）。本地实测 61 次 Orca bot 回复里，中位耗时 68 秒，其中 17 次超过 120 秒。修改 `ORCA_BRIDGE_TIMEOUT` 需在 `python3 bridge.py start '<unifiedAppId>'` 之前导出，并重启桥接进程生效。若在超时窗口内未拿到回复，按以下三种情况处理：
 
 **1. 问题已送达，bot 仍在运行。** 首次等待超时后，钉钉会收到 `Orca has not answered yet. Send any message later to collect the reply; that message will not be forwarded. ...`，此时 bot 仍在 Orca 里继续执行。若完成前又发来消息，钉钉会收到 `The earlier Orca request is still running, so this message was not forwarded. ...`。这两种情况都会在本地保留一条 `pending` 记录：
 
@@ -195,8 +195,8 @@ orca bot chats --bot 'your-bot-name'
 确认 Orca 里的旧请求已结束后，发 `重置` 会清掉未确认的 `pending` 并保留现有 Orca chat。只有当钉钉不可用或本地状态文件损坏时，才需要手动清理磁盘文件——同样先在 Orca 里确认旧请求已结束，再按顺序操作：
 
 1. 在桥接终端按 `Ctrl-C` 停掉进程。
-2. 将 `~/.orca-dingtalk-bridge/bridge-state-<64 位十六进制>.json` 移走（建议改名备份，不要直接删除）。
-3. 重新运行 `python3 bridge.py start`。下一条消息会开启新的 Orca chat。
+2. 在 `ORCA_BRIDGE_STATE_DIR` 指定的目录（默认 `~/.orca-dingtalk-bridge`）中，将当前使用的 `bridge-state-<64 位十六进制>.json` 改名备份。
+3. 重新运行 `python3 bridge.py start '<unifiedAppId>'`。下一条消息会开启新的 Orca chat。
 
 调大 `ORCA_BRIDGE_TIMEOUT` 能减少长耗时工具任务触发 `pending` 的频率，代价是单条消息持锁时间变长，期间发来的其他消息都会被拒收。若在存在 `pending` 期间换一个新终端标签重启桥接，Orca 1.4.268 仍支持读取已关闭旧终端的邮箱并取回迟到回复。
 
@@ -209,7 +209,7 @@ orca bot chats --bot 'your-bot-name'
 | 报错原文 | 原因 | 处理 |
 |---|---|---|
 | `Usage: python3 bridge.py start <dws unified app ID>` | 启动命令参数不对 | 改用 `python3 bridge.py start '<unifiedAppId>'` |
-| `Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.` | 两个变量不一致、为空、含逗号，或残留了旧变量 `DINGTALK_ALLOWED_USERS` | 按[第 5 步](#5-启动桥)重新导出环境变量 |
+| `Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.` | 两个变量不一致、为空、含逗号，或残留了旧变量 `DINGTALK_ALLOWED_USERS` | 先执行 `unset DINGTALK_ALLOWED_USERS`，再按[第 5 步](#5-启动桥)重新导出环境变量 |
 | `This bridge supports direct chats only.` | `DWS_ALLOWED_GROUPS` 不为 `none`，或设置了 `ORCA_BRIDGE_GROUPS` | 执行 `unset DWS_ALLOWED_GROUPS ORCA_BRIDGE_GROUPS` |
 | `Start the bridge in a dedicated Orca terminal.` | 当前不在 Orca 终端内，缺少合法的 `ORCA_TERMINAL_HANDLE` | 在 Orca 里新建普通 shell 终端标签再启动 |
 | `Set ORCA_BRIDGE_TIMEOUT to a positive number of seconds.` | 超时值不是正整数（如填了 `2m` 或 `0`） | 改为正整数秒数，如 `300` |
@@ -223,7 +223,7 @@ orca bot chats --bot 'your-bot-name'
 
 | 报错原文 | 原因 | 处理 |
 |---|---|---|
-| `Start dws through the bridge launcher so its allowlists are enforced.` | 绕过启动器手动运行了 `dws dev connect` | 停掉进程，改用 `python3 bridge.py start` 启动 |
+| `Start dws through the bridge launcher so its allowlists are enforced.` | 绕过启动器手动运行了 `dws dev connect` | 停掉进程，改用 `python3 bridge.py start '<unifiedAppId>'` 启动 |
 | `Orca refused the request before delivery. Check the bot and terminal settings.` | `ORCA_BRIDGE_BOT` 名称不存在，或启动桥接的终端已失效；消息未送达 | 用 `orca bot list` 核对 `ORCA_BRIDGE_BOT`，必要时重启桥接 |
 | `The saved Orca chat is unavailable. The next message will start a new chat.` | 之前保存的 Orca chat 已被删除 | 直接再发一次即可开启新 chat |
 | `The bridge is busy with another message. This message was not forwarded.` | 上一条消息仍在等待窗口内 | 等上一轮返回后再发 |

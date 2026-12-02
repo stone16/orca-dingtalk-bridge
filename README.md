@@ -123,7 +123,7 @@ export ORCA_BRIDGE_BOT='your-bot-name'
 python3 bridge.py start 'your-unified-app-id'
 ```
 
-`ORCA_BRIDGE_BOT` is required in practice: when unset, it defaults to `Sto` (the author's own bot name). Always start via `python3 bridge.py start` so both `dws` and `bridge.py` enforce the same allowlists.
+`ORCA_BRIDGE_BOT` is required in practice: when unset, it defaults to `Sto` (the author's own bot name). Always start via `python3 bridge.py start '<unifiedAppId>'` so both `dws` and `bridge.py` enforce the same allowlists.
 
 **Done when:** no `Bridge error:` line appears and the process stays in the foreground holding the `dws` Stream connection. Press `Ctrl-C` to stop.
 
@@ -135,7 +135,7 @@ Find the robot in DingTalk (search by app name), open a 1:1 direct chat with it,
 
 ## Configuration
 
-All configuration is read from environment variables at startup. After changing any variable, press `Ctrl-C` and run `python3 bridge.py start` again.
+All configuration is read from environment variables at startup. After changing any variable, press `Ctrl-C` and run `python3 bridge.py start '<unifiedAppId>'` again.
 
 | Variable | Required | Default | Description |
 |---|---|---|---|
@@ -172,7 +172,7 @@ If upgrading from an earlier release, run `unset DINGTALK_ALLOWED_USERS ORCA_BRI
 
 Orca processes questions asynchronously: `bridge.py` sends a question via `orca orchestration send`, receives a request ID, and polls only the launching terminal's mailbox (`orca orchestration inbox`) for a reply matching that request ID. An exclusive file lock ensures only one message is handled at a time; messages arriving mid-turn are rejected without reaching the bot.
 
-Each turn waits up to `ORCA_BRIDGE_TIMEOUT` seconds (default `300`). In a local sample of 61 Orca bot answers, the median took 68 seconds and 17 took over 120 seconds. Set `ORCA_BRIDGE_TIMEOUT` before `python3 bridge.py start` and restart the bridge after changing it. When an answer does not arrive within the wait budget, three cases apply:
+Each turn waits up to `ORCA_BRIDGE_TIMEOUT` seconds (default `300`). In a local sample of 61 Orca bot answers, the median took 68 seconds and 17 took over 120 seconds. Set `ORCA_BRIDGE_TIMEOUT` before `python3 bridge.py start '<unifiedAppId>'` and restart the bridge after changing it. When an answer does not arrive within the wait budget, three cases apply:
 
 **1. Delivered, still running.** On the first timeout, DingTalk receives `Orca has not answered yet. Send any message later to collect the reply; that message will not be forwarded. ...` while the bot continues working in Orca. If another message arrives before the bot finishes, DingTalk receives `The earlier Orca request is still running, so this message was not forwarded. ...`. Both keep a `pending` record on disk:
 
@@ -195,8 +195,8 @@ orca bot chats --bot 'your-bot-name'
 Once you confirm the old turn has finished in Orca, sending `重置` clears an unconfirmed `pending` record while keeping your existing Orca chat. Manual file cleanup is needed only if DingTalk is unavailable or the state file is corrupted—confirm the old turn finished in Orca first, then:
 
 1. Press `Ctrl-C` in the bridge terminal to stop it.
-2. Move `~/.orca-dingtalk-bridge/bridge-state-<64-hex-chars>.json` aside (rename it as a backup rather than deleting it outright).
-3. Run `python3 bridge.py start` again. The next message will open a new Orca chat.
+2. In the directory set by `ORCA_BRIDGE_STATE_DIR` (default `~/.orca-dingtalk-bridge`), rename the active `bridge-state-<64-hex-chars>.json` file as a backup.
+3. Run `python3 bridge.py start '<unifiedAppId>'` again. The next message will open a new Orca chat.
 
 Raising `ORCA_BRIDGE_TIMEOUT` reduces timeouts on long tool runs, at the cost of holding the bridge lock longer per message while other incoming messages are rejected. If you restart the bridge in a new terminal tab while a request is `pending`, Orca 1.4.268 continues serving the closed earlier terminal's mailbox so the late reply can still be recovered.
 
@@ -209,7 +209,7 @@ Every bridge error begins with `Bridge error:` followed by a fixed English messa
 | Exact error | Cause | Fix |
 |---|---|---|
 | `Usage: python3 bridge.py start <dws unified app ID>` | Wrong CLI arguments | Run `python3 bridge.py start '<unifiedAppId>'` |
-| `Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.` | Variables differ, are empty, contain commas, or legacy `DINGTALK_ALLOWED_USERS` is set | Re-export variables as shown in [step 5](#5-start-the-bridge) |
+| `Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.` | Variables differ, are empty, contain commas, or legacy `DINGTALK_ALLOWED_USERS` is set | Run `unset DINGTALK_ALLOWED_USERS`, then re-export variables as shown in [step 5](#5-start-the-bridge) |
 | `This bridge supports direct chats only.` | `DWS_ALLOWED_GROUPS` is not `none`, or `ORCA_BRIDGE_GROUPS` is set | `unset DWS_ALLOWED_GROUPS ORCA_BRIDGE_GROUPS` |
 | `Start the bridge in a dedicated Orca terminal.` | Not running inside an Orca terminal (`ORCA_TERMINAL_HANDLE` missing or invalid) | Open a new plain-shell terminal tab in Orca and start there |
 | `Set ORCA_BRIDGE_TIMEOUT to a positive number of seconds.` | Timeout is not a positive integer (e.g. `2m` or `0`) | Use integer seconds such as `300` |
@@ -223,7 +223,7 @@ Every bridge error begins with `Bridge error:` followed by a fixed English messa
 
 | Exact error | Cause | Fix |
 |---|---|---|
-| `Start dws through the bridge launcher so its allowlists are enforced.` | `dws dev connect` was started manually instead of via `bridge.py start` | Stop `dws` and start with `python3 bridge.py start` |
+| `Start dws through the bridge launcher so its allowlists are enforced.` | `dws dev connect` was started manually instead of via `bridge.py start` | Stop `dws` and start with `python3 bridge.py start '<unifiedAppId>'` |
 | `Orca refused the request before delivery. Check the bot and terminal settings.` | Wrong `ORCA_BRIDGE_BOT` name, or the launching terminal tab became invalid; question was not delivered | Check `orca bot list` against `ORCA_BRIDGE_BOT` and restart if needed |
 | `The saved Orca chat is unavailable. The next message will start a new chat.` | Previously saved Orca chat was deleted | Send your message again to open a fresh chat |
 | `The bridge is busy with another message. This message was not forwarded.` | An earlier message is still within its wait window | Wait for the current turn to finish before sending again |
