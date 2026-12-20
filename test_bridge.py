@@ -288,6 +288,8 @@ class CommandTests(unittest.TestCase):
             fake.write_text(FAKE_ORCA % json.dumps([mail("q1", 1)]), encoding="utf-8")
             fake.chmod(0o700)
             env = dict(ENV, PATH=f"{directory}{os.pathsep}{os.environ['PATH']}",
+                       HOME=os.environ.get("HOME", directory),
+                       TMPDIR=os.environ.get("TMPDIR", directory),
                        ORCA_BRIDGE_STATE_DIR=directory, ORCA_BRIDGE_BOT="Probe", ORCA_BRIDGE_TIMEOUT="5")
             result = subprocess.run([sys.executable, "-I", str(BRIDGE), "handle", probe], env=env,
                                     stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)

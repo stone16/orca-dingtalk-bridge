@@ -202,11 +202,11 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def pid_command_line(pid: int) -> str | None:
+def pid_command_line(pid: int, *, home_dir: Path, tmp_dir: Path) -> str | None:
     try:
         proc = subprocess.run(
             ["/bin/ps", "-p", str(pid), "-o", "command="],
-            env={"PATH": "/bin"},
+            env={"PATH": "/bin", "HOME": str(home_dir), "TMPDIR": str(tmp_dir)},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -221,17 +221,17 @@ def pid_command_line(pid: int) -> str | None:
     return line or None
 
 
-def pid_matches_owner(pid: int, owner_token: str) -> bool:
-    cmdline = pid_command_line(pid)
+def pid_matches_owner(pid: int, owner_token: str, *, home_dir: Path, tmp_dir: Path) -> bool:
+    cmdline = pid_command_line(pid, home_dir=home_dir, tmp_dir=tmp_dir)
     if not cmdline:
         return False
     return "lock-holder" in cmdline and owner_token in cmdline
 
 
-def stop_owned_pid(pid: int, owner_token: str, timeout: float = 3.0) -> tuple[bool, str]:
+def stop_owned_pid(pid: int, owner_token: str, *, home_dir: Path, tmp_dir: Path, timeout: float = 3.0) -> tuple[bool, str]:
     if not pid_alive(pid):
         return True, "already_exited"
-    if not pid_matches_owner(pid, owner_token):
+    if not pid_matches_owner(pid, owner_token, home_dir=home_dir, tmp_dir=tmp_dir):
         return True, "skipped_unowned_pid"
     try:
         os.kill(pid, signal.SIGTERM)
@@ -239,25 +239,40 @@ def stop_owned_pid(pid: int, owner_token: str, timeout: float = 3.0) -> tuple[bo
         return True, "already_exited"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not pid_alive(pid) or not pid_matches_owner(pid, owner_token):
+        if not pid_alive(pid) or not pid_matches_owner(pid, owner_token, home_dir=home_dir, tmp_dir=tmp_dir):
             return True, "terminated"
         time.sleep(0.05)
-    if pid_matches_owner(pid, owner_token):
+    if pid_matches_owner(pid, owner_token, home_dir=home_dir, tmp_dir=tmp_dir):
         try:
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             return True, "terminated"
         deadline = time.monotonic() + 1.0
         while time.monotonic() < deadline:
-            if not pid_alive(pid) or not pid_matches_owner(pid, owner_token):
+            if not pid_alive(pid) or not pid_matches_owner(pid, owner_token, home_dir=home_dir, tmp_dir=tmp_dir):
                 return True, "killed"
             time.sleep(0.05)
-    return (not pid_alive(pid) or not pid_matches_owner(pid, owner_token)), "failed_to_stop"
+    return (not pid_alive(pid) or not pid_matches_owner(pid, owner_token, home_dir=home_dir, tmp_dir=tmp_dir)), "failed_to_stop"
 
 
 def cmd_init(run_dir: Path) -> int:
     scratch = run_dir / "scratch"
+    manifest_path = run_dir / "manifest.json"
     existing_manifest = load_manifest(run_dir)
+    if manifest_path.exists() and existing_manifest is None:
+        print(
+            f"INIT REFUSED: {manifest_path} already exists and is not owned by {HARNESS_ID}. "
+            "Use a fresh --run-dir.",
+            file=sys.stderr,
+        )
+        return 1
+    if run_dir.exists() and existing_manifest is None and any(run_dir.iterdir()):
+        print(
+            f"INIT REFUSED: {run_dir} is a non-empty directory not owned by {HARNESS_ID}. "
+            "Use a fresh --run-dir.",
+            file=sys.stderr,
+        )
+        return 1
     if scratch.exists() and not scratch_owned_by_run(run_dir, existing_manifest):
         print(
             f"INIT REFUSED: {scratch} already exists and is not owned by {HARNESS_ID}. "
@@ -278,6 +293,10 @@ def cmd_init(run_dir: Path) -> int:
         d.mkdir(parents=True, exist_ok=True)
     for d in (state_dir, home_dir, unittest_home_dir, tmp_dir):
         d.chmod(0o700)
+
+    # Clear stale verdict artifacts when re-initializing an owned run_dir.
+    for stale in ("report.json", "summary.txt"):
+        (evidence_dir / stale).unlink(missing_ok=True)
 
     owner_token = uuid.uuid4().hex
     (scratch / ".verify-owner").write_text(owner_token + "\n", encoding="utf-8")
@@ -1359,7 +1378,12 @@ def cmd_cleanup(run_dir: Path) -> int:
                 pid = int(raw)
             if pid is None:
                 continue
-            ok, action = stop_owned_pid(pid, file_token)
+            ok, action = stop_owned_pid(
+                pid,
+                file_token,
+                home_dir=scratch / "home",
+                tmp_dir=scratch / "tmp",
+            )
             stopped.append({"pid_file": pid_file.name, "pid": pid, "action": action, "released": ok})
             if not ok:
                 still_alive.append(pid)
