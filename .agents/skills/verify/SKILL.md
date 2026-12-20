@@ -10,7 +10,7 @@ Run isolated, repeatable, real-subprocess verification of `bridge.py start` and 
 ## Scope and safety boundaries
 
 - **Surface:** Local CLI/subprocess bridge (`python3 -I bridge.py start <app-id>` and `python3 -I bridge.py handle <message>`).
-- **Isolated mocks only:** `verify.py` sets `PATH` strictly to `<run-dir>/scratch/bin` (containing ownership-verified synthetic `orca`, `dws`, and `python3` shims — never inheriting system `PATH` for `orca`/`dws`, so fallback to real clients is impossible) and points `ORCA_BRIDGE_STATE_DIR` at `<run-dir>/scratch/state`.
+- **Isolated mocks only:** `verify.py` runs both the `unittest` subprocess and all `bridge.py` / `lock-holder` subprocesses with a strictly empty temporary `HOME` (`<run-dir>/scratch/home` and `<run-dir>/scratch/unittest-home`), `TMPDIR` inside `<run-dir>/scratch/tmp`, and minimal `PATH` set strictly to `<run-dir>/scratch/bin` (containing ownership-verified synthetic `orca`, `dws`, `lock-holder`, and `python3` shims — zero real host `PATH`, `HOME`, or client fallback). `ORCA_BRIDGE_STATE_DIR` points strictly to `<run-dir>/scratch/state`.
 - **Forbidden:** Never connect to the user's live Orca runtime or live DingTalk/`dws` service, never send real messages or write real tickets, never read or modify `~/.orca-dingtalk-bridge`, and never use real credentials, staff IDs, private data, paid APIs, deployments, or git push changes.
 - **No port borrowing:** This bridge does not bind a TCP port in isolated verification. If any helper or future mode needs a port or background process, never borrow an existing service or occupied port; fail fast or allocate an isolated resource owned by the run.
 
@@ -46,7 +46,7 @@ python3 -I .agents/skills/verify/scripts/verify.py doctor --run-dir "$RUN_DIR"
 3. The absolute path to `bridge.py` contains no whitespace (`bridge.py start` refuses whitespace paths).
 4. `manifest.json` and `scratch/.verify-owner` exist and share a matching ownership token.
 5. `orca`, `dws`, and `python3` resolve inside `$RUN_DIR/scratch/bin`, mock `orca`/`dws` carry this run's ownership token, and the isolated `PATH` contains only `$RUN_DIR/scratch/bin` (no fallback to system `orca`/`dws`).
-6. `ORCA_BRIDGE_STATE_DIR` resolves inside `$RUN_DIR/scratch/state` and is distinct from `~/.orca-dingtalk-bridge`.
+6. `HOME` (`$RUN_DIR/scratch/home`, `$RUN_DIR/scratch/unittest-home`) and `ORCA_BRIDGE_STATE_DIR` (`$RUN_DIR/scratch/state`) resolve inside `$RUN_DIR/scratch/` and are distinct from the host `HOME` and `~/.orca-dingtalk-bridge`.
 
 `verify.py run` also enforces `doctor` internally before running any check and refuses to run against uninitialized or cleaned-up directories.
 

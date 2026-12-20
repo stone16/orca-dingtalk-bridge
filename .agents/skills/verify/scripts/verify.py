@@ -206,6 +206,7 @@ def pid_command_line(pid: int) -> str | None:
     try:
         proc = subprocess.run(
             ["/bin/ps", "-p", str(pid), "-o", "command="],
+            env={"PATH": "/bin"},
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
@@ -268,11 +269,15 @@ def cmd_init(run_dir: Path) -> int:
     bindir = scratch / "bin"
     state_dir = scratch / "state"
     pids_dir = scratch / "pids"
+    home_dir = scratch / "home"
+    unittest_home_dir = scratch / "unittest-home"
+    tmp_dir = scratch / "tmp"
     evidence_dir = run_dir / "evidence"
 
-    for d in (bindir, state_dir, pids_dir, evidence_dir):
+    for d in (bindir, state_dir, pids_dir, home_dir, unittest_home_dir, tmp_dir, evidence_dir):
         d.mkdir(parents=True, exist_ok=True)
-    state_dir.chmod(0o700)
+    for d in (state_dir, home_dir, unittest_home_dir, tmp_dir):
+        d.chmod(0o700)
 
     owner_token = uuid.uuid4().hex
     (scratch / ".verify-owner").write_text(owner_token + "\n", encoding="utf-8")
@@ -316,11 +321,15 @@ def isolated_env(run_dir: Path, extra: dict[str, str | None] | None = None) -> d
     bindir = scratch / "bin"
     state_dir = scratch / "state"
     home_dir = scratch / "home"
-    home_dir.mkdir(parents=True, exist_ok=True)
-    # Strictly isolate PATH to scratch/bin so real system `orca` or `dws` can never be resolved.
+    tmp_dir = scratch / "tmp"
+    home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Strictly isolate PATH to scratch/bin and HOME/TMPDIR to empty temp dirs inside scratch
+    # so real system `orca`, `dws`, or host `~/.orca-dingtalk-bridge` can never be resolved.
     env: dict[str, str] = {
         "PATH": str(bindir),
         "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
         "VERIFY_SCRATCH_DIR": str(scratch),
         "DINGTALK_OWNER_USER_ID": SYNTHETIC_OWNER,
         "DWS_ALLOWED_USERS": SYNTHETIC_OWNER,
@@ -336,6 +345,23 @@ def isolated_env(run_dir: Path, extra: dict[str, str | None] | None = None) -> d
             else:
                 env[k] = v
     return env
+
+
+def isolated_unittest_env(run_dir: Path) -> dict[str, str]:
+    scratch = run_dir / "scratch"
+    bindir = scratch / "bin"
+    home_dir = scratch / "unittest-home"
+    tmp_dir = scratch / "tmp"
+    if home_dir.exists():
+        shutil.rmtree(home_dir)
+    home_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    tmp_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return {
+        "PATH": str(bindir),
+        "HOME": str(home_dir),
+        "TMPDIR": str(tmp_dir),
+        "VERIFY_SCRATCH_DIR": str(scratch),
+    }
 
 
 def verify_mock_binary(path: Path, expected_token: str | None) -> tuple[bool, str]:
@@ -411,6 +437,18 @@ def evaluate_doctor(run_dir: Path, *, write_evidence: bool = True) -> tuple[bool
     )
     record("strict_isolated_path_only", os.pathsep not in isolated_path, f"PATH={isolated_path}")
 
+    real_home = Path.home().resolve()
+    home_dir = scratch / "home"
+    unittest_home_dir = scratch / "unittest-home"
+    record(
+        "isolated_home_dirs",
+        home_dir.is_dir()
+        and unittest_home_dir.is_dir()
+        and home_dir.resolve() != real_home
+        and unittest_home_dir.resolve() != real_home,
+        f"home={home_dir}, unittest_home={unittest_home_dir}",
+    )
+
     real_default_state = Path("~/.orca-dingtalk-bridge").expanduser().resolve()
     state_isolated = state_dir.is_dir() and state_dir.resolve() != real_default_state
     record("isolated_state_dir", state_isolated, f"state_dir={state_dir}")
@@ -473,8 +511,11 @@ def parse_unittest_counts(stderr: str) -> tuple[int | None, int]:
 
 
 def check_unittest(run_dir: Path) -> dict[str, object]:
+    scratch = run_dir / "scratch"
+    reset_mock_logs(scratch, {})
+    env = isolated_unittest_env(run_dir)
     cmd = [sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", ".", "-v"]
-    proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
+    proc = subprocess.run(cmd, cwd=REPO_ROOT, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
     ran_count, skipped_count = parse_unittest_counts(proc.stderr)
     effective_executed = (ran_count - skipped_count) if ran_count is not None else 0
 
@@ -495,6 +536,7 @@ def check_unittest(run_dir: Path) -> dict[str, object]:
         "status": status,
         "passed": status == "passed",
         "command": " ".join(cmd),
+        "env_isolation": {"PATH": env["PATH"], "HOME": env["HOME"], "TMPDIR": env["TMPDIR"]},
         "returncode": proc.returncode,
         "ran_tests": ran_count,
         "skipped_tests": skipped_count,
@@ -1046,8 +1088,14 @@ def check_negative_concurrent_lock(run_dir: Path) -> dict[str, object]:
     ready_file.unlink(missing_ok=True)
     reset_mock_logs(scratch, {})
 
+    holder_env = {
+        "PATH": str(scratch / "bin"),
+        "HOME": str(scratch / "home"),
+        "TMPDIR": str(scratch / "tmp"),
+    }
     holder = subprocess.Popen(
         [str(scratch / "bin" / "lock-holder"), str(lock_file), str(ready_file), f"--verify-token={owner_token}"],
+        env=holder_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
