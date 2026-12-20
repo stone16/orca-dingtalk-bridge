@@ -2,8 +2,9 @@
 """Isolated end-to-end verification harness for stone16/orca-dingtalk-bridge.
 
 Drives the real `bridge.py start` and `bridge.py handle` CLI entry points against
-synthetic mock `orca` and `dws` binaries in a disposable run directory. Never
-connects to the user's live Orca runtime, live DingTalk/dws account, or
+ownership-verified synthetic `orca` and `dws` binaries in a disposable run
+directory. Never inherits system `PATH` for `orca`/`dws`, never falls back to
+real clients, and never connects to live Orca desktop, live DingTalk/`dws`, or
 `~/.orca-dingtalk-bridge`.
 """
 
@@ -11,7 +12,6 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import errno
 import json
 import os
 import re
@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
@@ -28,12 +29,16 @@ BRIDGE_PY = REPO_ROOT / "bridge.py"
 TEST_BRIDGE_PY = REPO_ROOT / "test_bridge.py"
 DEFAULT_BASE_DIR = Path(tempfile.gettempdir()) / "orca-dingtalk-bridge-verify"
 
+HARNESS_ID = "orca-dingtalk-bridge-verify"
+HARNESS_SCHEMA_VERSION = 1
+
 SYNTHETIC_OWNER = "synthetic-owner-001"
 SYNTHETIC_APP_ID = "app-verify-001"
 SYNTHETIC_TERMINAL = "term_verify_001"
 SYNTHETIC_BOT = "SyntheticBot"
 
-FAKE_ORCA_SCRIPT = """#!/usr/bin/env python3
+FAKE_ORCA_TEMPLATE = """#!{python_exe}
+# VERIFY_OWNER_TOKEN={owner_token}
 import json
 import os
 import sys
@@ -45,30 +50,34 @@ scenario_path = run_scratch / "orca_scenario.json"
 calls_path = run_scratch / "orca_calls.jsonl"
 counter_path = run_scratch / "orca_send_count.txt"
 
-scenario = json.loads(scenario_path.read_text(encoding="utf-8")) if scenario_path.exists() else {}
+scenario = json.loads(scenario_path.read_text(encoding="utf-8")) if scenario_path.exists() else {{}}
 body = sys.stdin.read() if "--body-file" in args else None
 
 with calls_path.open("a", encoding="utf-8") as fh:
-    fh.write(json.dumps({"args": args, "body": body}) + "\\n")
+    fh.write(json.dumps({{"args": args, "body": body}}) + "\\n")
+
+if "--environment" not in args or args[args.index("--environment") + 1] != "local" or "--json" not in args:
+    print(json.dumps({{"ok": False, "error": {{"code": "invalid_flags", "message": "missing --environment local --json"}}}}))
+    sys.exit(1)
 
 if args[:2] == ["terminal", "show"]:
     term = args[args.index("--terminal") + 1]
-    terminal_obj = {"handle": term}
+    terminal_obj = {{"handle": term}}
     if scenario.get("agent_identity"):
         terminal_obj["agentIdentity"] = scenario["agent_identity"]
-    print(json.dumps({"ok": True, "result": {"terminal": terminal_obj}}))
+    print(json.dumps({{"ok": True, "result": {{"terminal": terminal_obj}}}}))
     sys.exit(0)
 
 if args[:2] == ["orchestration", "send"]:
     if scenario.get("send_error"):
         err = scenario["send_error"]
-        print(json.dumps({"ok": False, "error": err}))
+        print(json.dumps({{"ok": False, "error": err}}))
         sys.exit(1)
     count = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
     count += 1
     counter_path.write_text(str(count), encoding="utf-8")
-    msg_id = scenario.get("next_message_id") or f"req-verify-{count}"
-    print(json.dumps({"ok": True, "result": {"messageId": msg_id}}))
+    msg_id = scenario.get("next_message_id") or f"req-verify-{{count}}"
+    print(json.dumps({{"ok": True, "result": {{"messageId": msg_id}}}}))
     sys.exit(0)
 
 if args[:2] == ["orchestration", "inbox"]:
@@ -80,16 +89,16 @@ if args[:2] == ["orchestration", "inbox"]:
     else:
         messages = scenario.get("inbox_messages", [])
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else 20
-    # Return messages sorted descending by sequence, matching Orca inbox order.
     ordered = sorted(messages, key=lambda row: -row["sequence"])[:limit]
-    print(json.dumps({"ok": True, "result": {"messages": ordered}}))
+    print(json.dumps({{"ok": True, "result": {{"messages": ordered}}}}))
     sys.exit(0)
 
-print(json.dumps({"ok": False, "error": {"code": "unexpected_command", "message": " ".join(args)}}))
+print(json.dumps({{"ok": False, "error": {{"code": "unexpected_command", "message": " ".join(args)}}}}))
 sys.exit(1)
 """
 
-FAKE_DWS_SCRIPT = """#!/usr/bin/env python3
+FAKE_DWS_TEMPLATE = """#!{python_exe}
+# VERIFY_OWNER_TOKEN={owner_token}
 import json
 import os
 import sys
@@ -97,18 +106,19 @@ from pathlib import Path
 
 run_scratch = Path(os.environ["VERIFY_SCRATCH_DIR"])
 record_path = run_scratch / "dws_exec.json"
-record = {
+record = {{
     "argv": sys.argv[1:],
-    "env": {
+    "env": {{
         "DWS_ALLOWED_USERS": os.environ.get("DWS_ALLOWED_USERS"),
         "DWS_ALLOWED_GROUPS": os.environ.get("DWS_ALLOWED_GROUPS"),
         "ORCA_BRIDGE_SCOPE": os.environ.get("ORCA_BRIDGE_SCOPE"),
-    },
-}
+    }},
+}}
 record_path.write_text(json.dumps(record, indent=2), encoding="utf-8")
 """
 
-LOCK_HOLDER_SCRIPT = """#!/usr/bin/env python3
+LOCK_HOLDER_TEMPLATE = """#!{python_exe}
+# VERIFY_OWNER_TOKEN={owner_token}
 import fcntl
 import os
 import signal
@@ -125,9 +135,11 @@ ready_path.write_text(str(os.getpid()), encoding="utf-8")
 
 running = True
 
+
 def handle_term(_signum, _frame):
     global running
     running = False
+
 
 signal.signal(signal.SIGTERM, handle_term)
 while running:
@@ -152,6 +164,34 @@ def write_json(path: Path, data: object) -> None:
     path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
+def load_manifest(run_dir: Path) -> dict[str, object] | None:
+    manifest_path = run_dir / "manifest.json"
+    if not manifest_path.is_file():
+        return None
+    try:
+        data = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or data.get("harness") != HARNESS_ID:
+        return None
+    return data
+
+
+def scratch_owned_by_run(run_dir: Path, manifest: dict[str, object] | None) -> bool:
+    if not manifest:
+        return False
+    token = manifest.get("scratch_token")
+    if not isinstance(token, str) or not token:
+        return False
+    owner_file = run_dir / "scratch" / ".verify-owner"
+    if not owner_file.is_file():
+        return False
+    try:
+        return owner_file.read_text(encoding="utf-8").strip() == token
+    except OSError:
+        return False
+
+
 def pid_alive(pid: int) -> bool:
     try:
         os.kill(pid, 0)
@@ -162,32 +202,69 @@ def pid_alive(pid: int) -> bool:
         return True
 
 
-def stop_pid(pid: int, timeout: float = 3.0) -> bool:
+def pid_command_line(pid: int) -> str | None:
+    try:
+        proc = subprocess.run(
+            ["/bin/ps", "-p", str(pid), "-o", "command="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if proc.returncode != 0:
+        return None
+    line = proc.stdout.strip()
+    return line or None
+
+
+def pid_matches_owner(pid: int, owner_token: str) -> bool:
+    cmdline = pid_command_line(pid)
+    if not cmdline:
+        return False
+    return "lock-holder" in cmdline and owner_token in cmdline
+
+
+def stop_owned_pid(pid: int, owner_token: str, timeout: float = 3.0) -> tuple[bool, str]:
     if not pid_alive(pid):
-        return True
+        return True, "already_exited"
+    if not pid_matches_owner(pid, owner_token):
+        return True, "skipped_unowned_pid"
     try:
         os.kill(pid, signal.SIGTERM)
     except ProcessLookupError:
-        return True
+        return True, "already_exited"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
+        if not pid_alive(pid) or not pid_matches_owner(pid, owner_token):
+            return True, "terminated"
         time.sleep(0.05)
-    try:
-        os.kill(pid, signal.SIGKILL)
-    except ProcessLookupError:
-        return True
-    deadline = time.monotonic() + 1.0
-    while time.monotonic() < deadline:
-        if not pid_alive(pid):
-            return True
-        time.sleep(0.05)
-    return not pid_alive(pid)
+    if pid_matches_owner(pid, owner_token):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            return True, "terminated"
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline:
+            if not pid_alive(pid) or not pid_matches_owner(pid, owner_token):
+                return True, "killed"
+            time.sleep(0.05)
+    return (not pid_alive(pid) or not pid_matches_owner(pid, owner_token)), "failed_to_stop"
 
 
 def cmd_init(run_dir: Path) -> int:
     scratch = run_dir / "scratch"
+    existing_manifest = load_manifest(run_dir)
+    if scratch.exists() and not scratch_owned_by_run(run_dir, existing_manifest):
+        print(
+            f"INIT REFUSED: {scratch} already exists and is not owned by {HARNESS_ID}. "
+            "Use a fresh --run-dir.",
+            file=sys.stderr,
+        )
+        return 1
+
     bindir = scratch / "bin"
     state_dir = scratch / "state"
     pids_dir = scratch / "pids"
@@ -197,35 +274,53 @@ def cmd_init(run_dir: Path) -> int:
         d.mkdir(parents=True, exist_ok=True)
     state_dir.chmod(0o700)
 
-    for name, content in (
-        ("orca", FAKE_ORCA_SCRIPT),
-        ("dws", FAKE_DWS_SCRIPT),
-        ("lock-holder", LOCK_HOLDER_SCRIPT),
+    owner_token = uuid.uuid4().hex
+    (scratch / ".verify-owner").write_text(owner_token + "\n", encoding="utf-8")
+
+    python_exe = str(Path(sys.executable).resolve())
+    python_shim = bindir / "python3"
+    if python_shim.exists() or python_shim.is_symlink():
+        python_shim.unlink()
+    python_shim.symlink_to(python_exe)
+
+    for name, template in (
+        ("orca", FAKE_ORCA_TEMPLATE),
+        ("dws", FAKE_DWS_TEMPLATE),
+        ("lock-holder", LOCK_HOLDER_TEMPLATE),
     ):
         target = bindir / name
-        target.write_text(content, encoding="utf-8")
+        target.write_text(
+            template.format(python_exe=python_exe, owner_token=owner_token),
+            encoding="utf-8",
+        )
         target.chmod(0o700)
 
     manifest = {
+        "harness": HARNESS_ID,
+        "schema_version": HARNESS_SCHEMA_VERSION,
         "created_at": now_iso(),
         "repo_root": str(REPO_ROOT),
         "bridge_py": str(BRIDGE_PY),
         "run_dir": str(run_dir),
         "scratch_dir": str(scratch),
         "evidence_dir": str(evidence_dir),
+        "scratch_token": owner_token,
     }
     write_json(run_dir / "manifest.json", manifest)
     print(f"RUN_DIR={run_dir}")
     return 0
 
 
-def isolated_env(run_dir: Path, extra: dict[str, str] | None = None) -> dict[str, str]:
+def isolated_env(run_dir: Path, extra: dict[str, str | None] | None = None) -> dict[str, str]:
     scratch = run_dir / "scratch"
     bindir = scratch / "bin"
     state_dir = scratch / "state"
-    env = {
-        "PATH": f"{bindir}{os.pathsep}{os.environ.get('PATH', '')}",
-        "HOME": str(scratch / "home"),
+    home_dir = scratch / "home"
+    home_dir.mkdir(parents=True, exist_ok=True)
+    # Strictly isolate PATH to scratch/bin so real system `orca` or `dws` can never be resolved.
+    env: dict[str, str] = {
+        "PATH": str(bindir),
+        "HOME": str(home_dir),
         "VERIFY_SCRATCH_DIR": str(scratch),
         "DINGTALK_OWNER_USER_ID": SYNTHETIC_OWNER,
         "DWS_ALLOWED_USERS": SYNTHETIC_OWNER,
@@ -234,7 +329,6 @@ def isolated_env(run_dir: Path, extra: dict[str, str] | None = None) -> dict[str
         "ORCA_BRIDGE_TIMEOUT": "5",
         "ORCA_BRIDGE_STATE_DIR": str(state_dir),
     }
-    (scratch / "home").mkdir(parents=True, exist_ok=True)
     if extra:
         for k, v in extra.items():
             if v is None:
@@ -244,44 +338,100 @@ def isolated_env(run_dir: Path, extra: dict[str, str] | None = None) -> dict[str
     return env
 
 
-def cmd_doctor(run_dir: Path) -> int:
+def verify_mock_binary(path: Path, expected_token: str | None) -> tuple[bool, str]:
+    if not expected_token:
+        return False, "missing owner token"
+    if not path.is_file() or not os.access(path, os.X_OK):
+        return False, f"missing or non-executable: {path}"
+    try:
+        head = path.read_text(encoding="utf-8")[:512]
+    except OSError as exc:
+        return False, f"unreadable: {exc}"
+    marker = f"# VERIFY_OWNER_TOKEN={expected_token}"
+    if marker not in head:
+        return False, f"owner token mismatch in {path}"
+    return True, f"owned={path}"
+
+
+def evaluate_doctor(run_dir: Path, *, write_evidence: bool = True) -> tuple[bool, dict[str, object]]:
     scratch = run_dir / "scratch"
     bindir = scratch / "bin"
     state_dir = scratch / "state"
     evidence_dir = run_dir / "evidence"
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = load_manifest(run_dir)
+    owner_token = manifest.get("scratch_token") if isinstance(manifest, dict) else None
+    if not isinstance(owner_token, str):
+        owner_token = None
 
     checks: list[dict[str, object]] = []
 
     def record(name: str, ok: bool, detail: str) -> None:
         checks.append({"name": name, "ok": ok, "detail": detail})
 
-    record("python_version", sys.version_info >= (3, 10), f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}")
+    record(
+        "python_version",
+        sys.version_info >= (3, 10),
+        f"{sys.version_info.major}.{sys.version_info.minor}.{sys.version_info.micro}",
+    )
     record("bridge_exists", BRIDGE_PY.is_file(), str(BRIDGE_PY))
     record("test_bridge_exists", TEST_BRIDGE_PY.is_file(), str(TEST_BRIDGE_PY))
     record("bridge_path_no_whitespace", not any(ch.isspace() for ch in str(BRIDGE_PY)), str(BRIDGE_PY))
+    record(
+        "run_initialized_and_owned",
+        scratch_owned_by_run(run_dir, manifest),
+        f"manifest={manifest is not None}, scratch_owner_match={scratch_owned_by_run(run_dir, manifest)}",
+    )
 
-    env = isolated_env(run_dir)
-    resolved_orca = shutil.which("orca", path=env["PATH"])
-    resolved_dws = shutil.which("dws", path=env["PATH"])
+    isolated_path = str(bindir)
+    resolved_orca = shutil.which("orca", path=isolated_path) if bindir.is_dir() else None
+    resolved_dws = shutil.which("dws", path=isolated_path) if bindir.is_dir() else None
+    resolved_python = shutil.which("python3", path=isolated_path) if bindir.is_dir() else None
     expected_orca = str(bindir / "orca")
     expected_dws = str(bindir / "dws")
-    record("isolated_orca_on_path", resolved_orca == expected_orca, f"resolved={resolved_orca}")
-    record("isolated_dws_on_path", resolved_dws == expected_dws, f"resolved={resolved_dws}")
+    expected_python = str(bindir / "python3")
+
+    orca_owned, orca_detail = verify_mock_binary(bindir / "orca", owner_token)
+    dws_owned, dws_detail = verify_mock_binary(bindir / "dws", owner_token)
+
+    record(
+        "isolated_orca_on_path",
+        resolved_orca == expected_orca and orca_owned,
+        f"resolved={resolved_orca}; {orca_detail}",
+    )
+    record(
+        "isolated_dws_on_path",
+        resolved_dws == expected_dws and dws_owned,
+        f"resolved={resolved_dws}; {dws_detail}",
+    )
+    record(
+        "isolated_python3_on_path",
+        resolved_python == expected_python,
+        f"resolved={resolved_python}",
+    )
+    record("strict_isolated_path_only", os.pathsep not in isolated_path, f"PATH={isolated_path}")
 
     real_default_state = Path("~/.orca-dingtalk-bridge").expanduser().resolve()
     state_isolated = state_dir.is_dir() and state_dir.resolve() != real_default_state
     record("isolated_state_dir", state_isolated, f"state_dir={state_dir}")
 
-    all_ok = all(item["ok"] for item in checks)
-    payload = {
+    all_ok = all(bool(item["ok"]) for item in checks)
+    payload: dict[str, object] = {
         "checked_at": now_iso(),
         "run_dir": str(run_dir),
         "healthy": all_ok,
         "checks": checks,
     }
-    write_json(evidence_dir / "doctor.json", payload)
+    if write_evidence and (evidence_dir.is_dir() or manifest is not None):
+        evidence_dir.mkdir(parents=True, exist_ok=True)
+        write_json(evidence_dir / "doctor.json", payload)
+    return all_ok, payload
 
+
+def cmd_doctor(run_dir: Path) -> int:
+    all_ok, payload = evaluate_doctor(run_dir, write_evidence=True)
+    checks = payload["checks"]
+    assert isinstance(checks, list)
     status = "HEALTHY" if all_ok else "UNHEALTHY"
     print(f"DOCTOR: {status} ({sum(1 for c in checks if c['ok'])}/{len(checks)} checks passed)")
     for c in checks:
@@ -314,17 +464,44 @@ def make_mail(request_id: str, sequence: int, chat: str, body: str) -> dict[str,
     }
 
 
+def parse_unittest_counts(stderr: str) -> tuple[int | None, int]:
+    ran_match = re.search(r"^Ran (\d+) tests? in ", stderr, re.MULTILINE)
+    ran_count = int(ran_match.group(1)) if ran_match else None
+    skipped_match = re.search(r"skipped=(\d+)", stderr)
+    skipped_count = int(skipped_match.group(1)) if skipped_match else 0
+    return ran_count, skipped_count
+
+
 def check_unittest(run_dir: Path) -> dict[str, object]:
     cmd = [sys.executable, "-I", "-B", "-m", "unittest", "discover", "-s", ".", "-v"]
     proc = subprocess.run(cmd, cwd=REPO_ROOT, capture_output=True, text=True, timeout=60)
-    passed = proc.returncode == 0 and "OK" in proc.stderr
+    ran_count, skipped_count = parse_unittest_counts(proc.stderr)
+    effective_executed = (ran_count - skipped_count) if ran_count is not None else 0
+
+    errors: list[str] = []
+    if ran_count == 0 or (proc.returncode == 0 and effective_executed <= 0):
+        status = "unverified"
+        errors.append(
+            f"unittest executed 0 non-skipped tests (ran={ran_count}, skipped={skipped_count}, rc={proc.returncode})"
+        )
+    elif proc.returncode == 0 and re.search(r"^OK\b", proc.stderr, re.MULTILINE) and effective_executed > 0:
+        status = "passed"
+    else:
+        status = "failed"
+        errors.append(f"unittest failed (rc={proc.returncode}, ran={ran_count}, skipped={skipped_count})")
+
     return {
         "id": "unittest",
-        "passed": passed,
+        "status": status,
+        "passed": status == "passed",
         "command": " ".join(cmd),
         "returncode": proc.returncode,
+        "ran_tests": ran_count,
+        "skipped_tests": skipped_count,
+        "effective_executed": effective_executed,
         "stdout": proc.stdout,
         "stderr": proc.stderr,
+        "errors": errors,
     }
 
 
@@ -364,17 +541,21 @@ def check_launcher_happy(run_dir: Path) -> dict[str, object]:
         scope = dws_env.get("ORCA_BRIDGE_SCOPE") or ""
         if not re.fullmatch(r"[0-9a-f]{64}", scope):
             errors.append(f"invalid ORCA_BRIDGE_SCOPE: {scope!r}")
-    if not orca_calls or orca_calls[0]["args"][:2] != ["terminal", "show"]:
-        errors.append(f"expected terminal show call, got {orca_calls}")
+
+    expected_show_args = ["terminal", "show", "--terminal", SYNTHETIC_TERMINAL, "--environment", "local", "--json"]
+    if len(orca_calls) != 1 or orca_calls[0]["args"] != expected_show_args:
+        errors.append(f"expected exact terminal show call {expected_show_args}, got {orca_calls}")
 
     return {
         "id": "launcher-happy",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
         "command": " ".join(cmd),
         "returncode": proc.returncode,
         "stdout": proc.stdout,
         "stderr": proc.stderr,
         "dws_exec": dws_record,
+        "orca_calls": orca_calls,
         "errors": errors,
     }
 
@@ -383,14 +564,28 @@ def check_handle_relay_and_reuse(run_dir: Path) -> dict[str, object]:
     scratch = run_dir / "scratch"
     state_dir = scratch / "state"
 
-    # First run start to obtain the exact --agent-cmd and env produced by launcher.
     reset_mock_logs(scratch, {})
     base_env = isolated_env(run_dir)
     start_proc = subprocess.run(
         [sys.executable, "-I", str(BRIDGE_PY), "start", SYNTHETIC_APP_ID],
-        env=base_env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+        env=base_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
     )
-    dws_record = json.loads((scratch / "dws_exec.json").read_text(encoding="utf-8"))
+    dws_record_path = scratch / "dws_exec.json"
+    if start_proc.returncode != 0 or not dws_record_path.exists():
+        return {
+            "id": "handle-relay-and-reuse",
+            "status": "failed",
+            "passed": False,
+            "start_rc": start_proc.returncode,
+            "start_stderr": start_proc.stderr,
+            "errors": [f"launcher failed before relay test (rc={start_proc.returncode}, stderr={start_proc.stderr!r})"],
+        }
+
+    dws_record = json.loads(dws_record_path.read_text(encoding="utf-8"))
     agent_cmd = dws_record["argv"][dws_record["argv"].index("--agent-cmd") + 1].split()
     scope = dws_record["env"]["ORCA_BRIDGE_SCOPE"]
     state_file = state_dir / f"bridge-state-{scope}.json"
@@ -403,8 +598,14 @@ def check_handle_relay_and_reuse(run_dir: Path) -> dict[str, object]:
         "inbox_before_send": [],
         "inbox_after_send": [make_mail("req-turn-1", 10, "chat_verify_1", "  **Synthetic reply 1**  ")],
     })
-    t1 = subprocess.run([*agent_cmd, "hello from synthetic DM"], env=handle_env,
-                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    t1 = subprocess.run(
+        [*agent_cmd, "hello from synthetic DM"],
+        env=handle_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     t1_calls = read_orca_calls(scratch)
     t1_state_reread = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else None
 
@@ -418,23 +619,38 @@ def check_handle_relay_and_reuse(run_dir: Path) -> dict[str, object]:
             make_mail("req-turn-2", 20, "chat_verify_1", "**Synthetic reply 2**"),
         ],
     })
-    t2 = subprocess.run([*agent_cmd, flag_msg], env=handle_env,
-                        stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    t2 = subprocess.run(
+        [*agent_cmd, flag_msg],
+        env=handle_env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     t2_calls = read_orca_calls(scratch)
     t2_state_reread = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else None
 
     errors: list[str] = []
-    if start_proc.returncode != 0:
-        errors.append(f"start failed: rc={start_proc.returncode}")
     if (t1.returncode, t1.stdout, t1.stderr) != (0, "**Synthetic reply 1**\n", ""):
         errors.append(f"turn 1 mismatch: rc={t1.returncode} out={t1.stdout!r} err={t1.stderr!r}")
     t1_sends = [c for c in t1_calls if c["args"][:2] == ["orchestration", "send"]]
+    expected_t1_args = [
+        "orchestration", "send",
+        "--to", f"bot:{SYNTHETIC_BOT}",
+        "--from", SYNTHETIC_TERMINAL,
+        "--chat", "new",
+        "--type", "question",
+        "--subject", "DingTalk bridge",
+        "--body-file", "-",
+        "--environment", "local",
+        "--json",
+    ]
     if len(t1_sends) != 1:
         errors.append(f"expected 1 send on turn 1, got {len(t1_sends)}")
     else:
         s1 = t1_sends[0]
-        if s1["args"][2:8] != ["--to", f"bot:{SYNTHETIC_BOT}", "--from", SYNTHETIC_TERMINAL, "--chat", "new"]:
-            errors.append(f"turn 1 send args mismatch: {s1['args']}")
+        if s1["args"] != expected_t1_args:
+            errors.append(f"turn 1 send args mismatch: {s1['args']} != {expected_t1_args}")
         if not (s1["body"] or "").endswith("\n\nhello from synthetic DM"):
             errors.append("turn 1 body missing user text")
         if "Keep credentials, tokens, secrets" not in (s1["body"] or ""):
@@ -445,12 +661,23 @@ def check_handle_relay_and_reuse(run_dir: Path) -> dict[str, object]:
     if (t2.returncode, t2.stdout, t2.stderr) != (0, "**Synthetic reply 2**\n", ""):
         errors.append(f"turn 2 mismatch: rc={t2.returncode} out={t2.stdout!r} err={t2.stderr!r}")
     t2_sends = [c for c in t2_calls if c["args"][:2] == ["orchestration", "send"]]
+    expected_t2_args = [
+        "orchestration", "send",
+        "--to", f"bot:{SYNTHETIC_BOT}",
+        "--from", SYNTHETIC_TERMINAL,
+        "--chat", "chat_verify_1",
+        "--type", "question",
+        "--subject", "DingTalk bridge",
+        "--body-file", "-",
+        "--environment", "local",
+        "--json",
+    ]
     if len(t2_sends) != 1:
         errors.append(f"expected 1 send on turn 2, got {len(t2_sends)}")
     else:
         s2 = t2_sends[0]
-        if "--chat" not in s2["args"] or s2["args"][s2["args"].index("--chat") + 1] != "chat_verify_1":
-            errors.append(f"turn 2 did not reuse chat_verify_1: {s2['args']}")
+        if s2["args"] != expected_t2_args:
+            errors.append(f"turn 2 send args mismatch: {s2['args']} != {expected_t2_args}")
         if "--help" in s2["args"]:
             errors.append("flag-like message leaked into orca argv")
         if not (s2["body"] or "").endswith("\n\n" + flag_msg):
@@ -460,9 +687,22 @@ def check_handle_relay_and_reuse(run_dir: Path) -> dict[str, object]:
 
     return {
         "id": "handle-relay-and-reuse",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
-        "turn1": {"rc": t1.returncode, "stdout": t1.stdout, "stderr": t1.stderr, "state_reread": t1_state_reread},
-        "turn2": {"rc": t2.returncode, "stdout": t2.stdout, "stderr": t2.stderr, "state_reread": t2_state_reread},
+        "turn1": {
+            "rc": t1.returncode,
+            "stdout": t1.stdout,
+            "stderr": t1.stderr,
+            "state_reread": t1_state_reread,
+            "orca_calls": t1_calls,
+        },
+        "turn2": {
+            "rc": t2.returncode,
+            "stdout": t2.stdout,
+            "stderr": t2.stderr,
+            "state_reread": t2_state_reread,
+            "orca_calls": t2_calls,
+        },
         "errors": errors,
     }
 
@@ -477,16 +717,23 @@ def check_pending_timeout_and_recovery(run_dir: Path) -> dict[str, object]:
     env = isolated_env(run_dir, extra={
         "DWS_ALLOWED_GROUPS": "none",
         "ORCA_BRIDGE_SCOPE": scope,
-        "ORCA_BRIDGE_TIMEOUT": "1",
+        "ORCA_BRIDGE_TIMEOUT": "2",
     })
 
-    # Turn 1: send succeeds, reply does not arrive before 1s timeout.
+    # Turn 1: send succeeds, reply does not arrive before 2s timeout.
     reset_mock_logs(scratch, {
         "next_message_id": "req-slow-1",
         "inbox_messages": [make_mail("req-old", 5, "chat_verify_1", "old")],
     })
-    t1 = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "handle", "slow question"],
-                        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    t1 = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "handle", "slow question"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    t1_calls = read_orca_calls(scratch)
     state_after_timeout = json.loads(state_file.read_text(encoding="utf-8"))
 
     # Turn 2: reply now present in inbox; next message collects without resending.
@@ -496,8 +743,14 @@ def check_pending_timeout_and_recovery(run_dir: Path) -> dict[str, object]:
             make_mail("req-slow-1", 15, "chat_verify_1", "**Late synthetic answer**"),
         ],
     })
-    t2 = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "handle", "ping"],
-                        env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    t2 = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "handle", "ping"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     t2_calls = read_orca_calls(scratch)
     state_after_recovery = json.loads(state_file.read_text(encoding="utf-8"))
 
@@ -522,9 +775,20 @@ def check_pending_timeout_and_recovery(run_dir: Path) -> dict[str, object]:
 
     return {
         "id": "pending-timeout-and-recovery",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
-        "timeout_turn": {"rc": t1.returncode, "stderr": t1.stderr.strip(), "state_reread": state_after_timeout},
-        "recovery_turn": {"rc": t2.returncode, "stdout": t2.stdout, "state_reread": state_after_recovery},
+        "timeout_turn": {
+            "rc": t1.returncode,
+            "stderr": t1.stderr.strip(),
+            "state_reread": state_after_timeout,
+            "orca_calls": t1_calls,
+        },
+        "recovery_turn": {
+            "rc": t2.returncode,
+            "stdout": t2.stdout,
+            "state_reread": state_after_recovery,
+            "orca_calls": t2_calls,
+        },
         "errors": errors,
     }
 
@@ -546,8 +810,14 @@ def check_pending_reset_and_stale_chat(run_dir: Path) -> dict[str, object]:
 
     # Part A: 重置 clears pending without calling orca, keeping chat.
     reset_mock_logs(scratch, {})
-    r_reset = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "handle", "  重置  "],
-                             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    r_reset = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "handle", "  重置  "],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     reset_calls = read_orca_calls(scratch)
     state_after_reset = json.loads(state_file.read_text(encoding="utf-8"))
 
@@ -556,8 +826,15 @@ def check_pending_reset_and_stale_chat(run_dir: Path) -> dict[str, object]:
         "inbox_messages": [],
         "send_error": {"code": "bot_chat_not_found", "message": "chat deleted"},
     })
-    r_stale = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "handle", "after deleted chat"],
-                             env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    r_stale = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "handle", "after deleted chat"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    stale_calls = read_orca_calls(scratch)
     state_after_stale = json.loads(state_file.read_text(encoding="utf-8"))
 
     errors: list[str] = []
@@ -579,19 +856,35 @@ def check_pending_reset_and_stale_chat(run_dir: Path) -> dict[str, object]:
 
     return {
         "id": "pending-reset-and-stale-chat",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
-        "reset": {"rc": r_reset.returncode, "stdout": r_reset.stdout, "state_reread": state_after_reset},
-        "stale_chat": {"rc": r_stale.returncode, "stderr": r_stale.stderr.strip(), "state_reread": state_after_stale},
+        "reset": {"rc": r_reset.returncode, "stdout": r_reset.stdout, "state_reread": state_after_reset, "orca_calls": reset_calls},
+        "stale_chat": {"rc": r_stale.returncode, "stderr": r_stale.stderr.strip(), "state_reread": state_after_stale, "orca_calls": stale_calls},
         "errors": errors,
     }
 
 
 def check_negative_allowlist_and_dm_only(run_dir: Path) -> dict[str, object]:
     scratch = run_dir / "scratch"
-    cases = [
+    cases: list[tuple[str, dict[str, str | None], str]] = [
+        (
+            "empty-owner",
+            {"DINGTALK_OWNER_USER_ID": "", "DWS_ALLOWED_USERS": ""},
+            "Bridge error: Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.",
+        ),
+        (
+            "mismatched-allowed-users",
+            {"DWS_ALLOWED_USERS": "other-user-999"},
+            "Bridge error: Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.",
+        ),
         (
             "multi-user-allowlist",
             {"DWS_ALLOWED_USERS": f"{SYNTHETIC_OWNER},stranger"},
+            "Bridge error: Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.",
+        ),
+        (
+            "legacy-allowed-users",
+            {"DINGTALK_ALLOWED_USERS": SYNTHETIC_OWNER},
             "Bridge error: Set DWS_ALLOWED_USERS to exactly the staff ID in DINGTALK_OWNER_USER_ID.",
         ),
         (
@@ -610,8 +903,14 @@ def check_negative_allowlist_and_dm_only(run_dir: Path) -> dict[str, object]:
     for label, overrides, expected_err in cases:
         reset_mock_logs(scratch, {})
         env = isolated_env(run_dir, extra=overrides)
-        proc = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "start", SYNTHETIC_APP_ID],
-                              env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+        proc = subprocess.run(
+            [sys.executable, "-I", str(BRIDGE_PY), "start", SYNTHETIC_APP_ID],
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
         dws_invoked = (scratch / "dws_exec.json").exists()
         orca_calls = read_orca_calls(scratch)
         case_ok = (
@@ -622,11 +921,21 @@ def check_negative_allowlist_and_dm_only(run_dir: Path) -> dict[str, object]:
             and not orca_calls
         )
         if not case_ok:
-            errors.append(f"{label} failed: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r} dws={dws_invoked}")
-        results.append({"case": label, "rc": proc.returncode, "stderr": proc.stderr.strip(), "dws_invoked": dws_invoked})
+            errors.append(
+                f"{label} failed: rc={proc.returncode} out={proc.stdout!r} err={proc.stderr!r} "
+                f"dws={dws_invoked} orca_calls={len(orca_calls)}"
+            )
+        results.append({
+            "case": label,
+            "rc": proc.returncode,
+            "stderr": proc.stderr.strip(),
+            "dws_invoked": dws_invoked,
+            "orca_call_count": len(orca_calls),
+        })
 
     return {
         "id": "negative-allowlist-and-dm-only",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
         "cases": results,
         "errors": errors,
@@ -638,46 +947,86 @@ def check_negative_agent_pane_and_direct_handle(run_dir: Path) -> dict[str, obje
     errors: list[str] = []
     details: dict[str, object] = {}
 
-    # 1. Agent pane rejected on start
+    # 1. Agent pane rejected on start (only terminal show permitted; no send and no dws)
     reset_mock_logs(scratch, {"agent_identity": "codex"})
-    p_agent = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "start", SYNTHETIC_APP_ID],
-                             env=isolated_env(run_dir), stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
+    p_agent = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "start", SYNTHETIC_APP_ID],
+        env=isolated_env(run_dir),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
     dws_invoked = (scratch / "dws_exec.json").exists()
-    if (p_agent.returncode != 1 or p_agent.stdout != ""
-            or "Bridge error: Start the bridge in a live, plain-shell Orca terminal." not in p_agent.stderr
-            or dws_invoked):
-        errors.append(f"agent-pane check failed: rc={p_agent.returncode} err={p_agent.stderr!r} dws={dws_invoked}")
-    details["agent_pane"] = {"rc": p_agent.returncode, "stderr": p_agent.stderr.strip(), "dws_invoked": dws_invoked}
+    agent_orca_calls = read_orca_calls(scratch)
+    expected_show_args = ["terminal", "show", "--terminal", SYNTHETIC_TERMINAL, "--environment", "local", "--json"]
+    if (
+        p_agent.returncode != 1
+        or p_agent.stdout != ""
+        or "Bridge error: Start the bridge in a live, plain-shell Orca terminal." not in p_agent.stderr
+        or dws_invoked
+        or len(agent_orca_calls) != 1
+        or agent_orca_calls[0]["args"] != expected_show_args
+    ):
+        errors.append(
+            f"agent-pane check failed: rc={p_agent.returncode} err={p_agent.stderr!r} "
+            f"dws={dws_invoked} orca_calls={agent_orca_calls}"
+        )
+    details["agent_pane"] = {
+        "rc": p_agent.returncode,
+        "stderr": p_agent.stderr.strip(),
+        "dws_invoked": dws_invoked,
+        "orca_calls": agent_orca_calls,
+    }
 
     # 2. Direct handle without launcher scope
     reset_mock_logs(scratch, {})
-    p_scope = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "handle", "hi"],
-                             env=isolated_env(run_dir, extra={"DWS_ALLOWED_GROUPS": "none", "ORCA_BRIDGE_SCOPE": ""}),
-                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-    if (p_scope.returncode != 1 or p_scope.stdout != ""
-            or "Bridge error: Start dws through the bridge launcher so its allowlists are enforced." not in p_scope.stderr
-            or read_orca_calls(scratch)):
-        errors.append(f"direct-handle check failed: rc={p_scope.returncode} err={p_scope.stderr!r}")
-    details["direct_handle"] = {"rc": p_scope.returncode, "stderr": p_scope.stderr.strip()}
+    p_scope = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "handle", "hi"],
+        env=isolated_env(run_dir, extra={"DWS_ALLOWED_GROUPS": "none", "ORCA_BRIDGE_SCOPE": ""}),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    scope_orca_calls = read_orca_calls(scratch)
+    if (
+        p_scope.returncode != 1
+        or p_scope.stdout != ""
+        or "Bridge error: Start dws through the bridge launcher so its allowlists are enforced." not in p_scope.stderr
+        or scope_orca_calls
+    ):
+        errors.append(f"direct-handle check failed: rc={p_scope.returncode} err={p_scope.stderr!r} calls={scope_orca_calls}")
+    details["direct_handle"] = {"rc": p_scope.returncode, "stderr": p_scope.stderr.strip(), "orca_calls": scope_orca_calls}
 
     # 3. Invalid timeout without traceback
     reset_mock_logs(scratch, {})
-    p_timeout = subprocess.run([sys.executable, "-I", str(BRIDGE_PY), "handle", "hi"],
-                               env=isolated_env(run_dir, extra={
-                                   "DWS_ALLOWED_GROUPS": "none",
-                                   "ORCA_BRIDGE_SCOPE": "d" * 64,
-                                   "ORCA_BRIDGE_TIMEOUT": "2m",
-                               }),
-                               stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15)
-    if (p_timeout.returncode != 1 or p_timeout.stdout != ""
-            or "Bridge error: Set ORCA_BRIDGE_TIMEOUT to a positive number of seconds." not in p_timeout.stderr
-            or "Traceback" in p_timeout.stderr
-            or read_orca_calls(scratch)):
-        errors.append(f"invalid-timeout check failed: rc={p_timeout.returncode} err={p_timeout.stderr!r}")
-    details["invalid_timeout"] = {"rc": p_timeout.returncode, "stderr": p_timeout.stderr.strip()}
+    p_timeout = subprocess.run(
+        [sys.executable, "-I", str(BRIDGE_PY), "handle", "hi"],
+        env=isolated_env(run_dir, extra={
+            "DWS_ALLOWED_GROUPS": "none",
+            "ORCA_BRIDGE_SCOPE": "d" * 64,
+            "ORCA_BRIDGE_TIMEOUT": "2m",
+        }),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    timeout_orca_calls = read_orca_calls(scratch)
+    if (
+        p_timeout.returncode != 1
+        or p_timeout.stdout != ""
+        or "Bridge error: Set ORCA_BRIDGE_TIMEOUT to a positive number of seconds." not in p_timeout.stderr
+        or "Traceback" in p_timeout.stderr
+        or timeout_orca_calls
+    ):
+        errors.append(f"invalid-timeout check failed: rc={p_timeout.returncode} err={p_timeout.stderr!r} calls={timeout_orca_calls}")
+    details["invalid_timeout"] = {"rc": p_timeout.returncode, "stderr": p_timeout.stderr.strip(), "orca_calls": timeout_orca_calls}
 
     return {
         "id": "negative-agent-pane-and-direct-handle",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
         "details": details,
         "errors": errors,
@@ -688,6 +1037,8 @@ def check_negative_concurrent_lock(run_dir: Path) -> dict[str, object]:
     scratch = run_dir / "scratch"
     state_dir = scratch / "state"
     pids_dir = scratch / "pids"
+    manifest = load_manifest(run_dir) or {}
+    owner_token = str(manifest.get("scratch_token", ""))
     scope = "e" * 64
     lock_file = state_dir / f"bridge-state-{scope}.lock"
     ready_file = scratch / "lock_holder_ready.txt"
@@ -696,13 +1047,20 @@ def check_negative_concurrent_lock(run_dir: Path) -> dict[str, object]:
     reset_mock_logs(scratch, {})
 
     holder = subprocess.Popen(
-        [str(scratch / "bin" / "lock-holder"), str(lock_file), str(ready_file)],
-        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        [str(scratch / "bin" / "lock-holder"), str(lock_file), str(ready_file), f"--verify-token={owner_token}"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
     )
-    pid_file.write_text(str(holder.pid), encoding="utf-8")
+    write_json(pid_file, {
+        "pid": holder.pid,
+        "owner_token": owner_token,
+        "started_at": now_iso(),
+    })
 
     errors: list[str] = []
     proc_result = None
+    orca_calls: list[dict[str, object]] = []
     released = False
     try:
         deadline = time.monotonic() + 5.0
@@ -717,13 +1075,18 @@ def check_negative_concurrent_lock(run_dir: Path) -> dict[str, object]:
             })
             proc_result = subprocess.run(
                 [sys.executable, "-I", str(BRIDGE_PY), "handle", "concurrent msg"],
-                env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=15,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=15,
             )
+            orca_calls = read_orca_calls(scratch)
             if proc_result.returncode != 1 or proc_result.stdout != "":
                 errors.append(f"expected rc=1 empty stdout, got rc={proc_result.returncode} out={proc_result.stdout!r}")
             if "Bridge error: The bridge is busy with another message. This message was not forwarded." not in proc_result.stderr:
                 errors.append(f"unexpected busy stderr: {proc_result.stderr!r}")
-            if read_orca_calls(scratch):
+            if orca_calls:
                 errors.append("concurrent request unexpectedly called orca")
     finally:
         holder.terminate()
@@ -743,9 +1106,11 @@ def check_negative_concurrent_lock(run_dir: Path) -> dict[str, object]:
 
     return {
         "id": "negative-concurrent-lock",
+        "status": "passed" if not errors else "failed",
         "passed": len(errors) == 0,
         "returncode": proc_result.returncode if proc_result else None,
         "stderr": proc_result.stderr.strip() if proc_result else "",
+        "orca_calls": orca_calls,
         "holder_pid": holder.pid,
         "holder_released": released,
         "errors": errors,
@@ -762,15 +1127,43 @@ ALL_CHECKS = [
     ("negative-agent-pane-and-direct-handle", check_negative_agent_pane_and_direct_handle),
     ("negative-concurrent-lock", check_negative_concurrent_lock),
 ]
+VALID_CHECK_IDS = {name for name, _ in ALL_CHECKS}
+
+
+def write_summary(evidence_dir: Path, verdict: str, executed: int, passed: int, failed: int, unverified: int, skipped: int) -> None:
+    summary_lines = [
+        f"verdict: {verdict}",
+        f"executed: {executed} passed: {passed} failed: {failed} unverified: {unverified} skipped: {skipped}",
+        f"evidence: {evidence_dir / 'report.json'}",
+    ]
+    (evidence_dir / "summary.txt").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
 
 
 def cmd_run(run_dir: Path, only: list[str] | None, skip_unittest: bool) -> int:
+    # Enforce isolation preflight before executing any check; refuse uninitialized or cleaned-up run dirs.
+    healthy, doctor_payload = evaluate_doctor(run_dir, write_evidence=False)
+    if not healthy:
+        failed_checks = [c["name"] for c in doctor_payload["checks"] if not c["ok"]]  # type: ignore[index]
+        print(
+            f"RUN REFUSED: run_dir is uninitialized or unhealthy ({', '.join(failed_checks)}). "
+            "Run `verify.py init` and `verify.py doctor` first.",
+            file=sys.stderr,
+        )
+        return 1
+
     evidence_dir = run_dir / "evidence"
     evidence_dir.mkdir(parents=True, exist_ok=True)
+    write_json(evidence_dir / "doctor.json", doctor_payload)
 
     selected = []
     skipped = []
-    only_set = set(only) if only is not None else None
+    unknown_ids: list[str] = []
+    if only is not None:
+        only_set = set(only)
+        unknown_ids = sorted(x for x in only_set if x not in VALID_CHECK_IDS)
+    else:
+        only_set = None
+
     for name, fn in ALL_CHECKS:
         if skip_unittest and name == "unittest":
             skipped.append({"id": name, "reason": "--skip-unittest"})
@@ -781,34 +1174,79 @@ def cmd_run(run_dir: Path, only: list[str] | None, skip_unittest: bool) -> int:
         selected.append((name, fn))
 
     if not selected:
+        reason = "0 checks executed (all checks skipped or filter matched nothing)."
+        if unknown_ids:
+            reason += f" Unknown check IDs: {', '.join(unknown_ids)}."
         report = {
             "finished_at": now_iso(),
             "run_dir": str(run_dir),
             "verdict": "UNVERIFIED",
-            "reason": "0 checks executed (all checks skipped or filter matched nothing).",
+            "reason": reason,
             "executed": 0,
             "passed": 0,
             "failed": 0,
+            "unverified": 0,
             "skipped": skipped,
+            "unknown_ids": unknown_ids,
             "results": [],
         }
         write_json(evidence_dir / "report.json", report)
+        write_summary(evidence_dir, "UNVERIFIED", 0, 0, 0, 0, len(skipped))
         print("VERDICT: UNVERIFIED (0 checks executed; exit 2)")
         return 2
 
+    if unknown_ids:
+        reason = f"Unknown check ID(s) in --only: {', '.join(unknown_ids)}"
+        report = {
+            "finished_at": now_iso(),
+            "run_dir": str(run_dir),
+            "verdict": "NOT_VERIFIED",
+            "reason": reason,
+            "executed": 0,
+            "passed": 0,
+            "failed": len(unknown_ids),
+            "unverified": 0,
+            "skipped": skipped,
+            "unknown_ids": unknown_ids,
+            "results": [],
+        }
+        write_json(evidence_dir / "report.json", report)
+        write_summary(evidence_dir, "NOT_VERIFIED", 0, 0, len(unknown_ids), 0, len(skipped))
+        print(f"VERDICT: NOT_VERIFIED ({reason})", file=sys.stderr)
+        return 1
+
     results = []
     for name, fn in selected:
-        res = fn(run_dir)
+        try:
+            res = fn(run_dir)
+        except Exception as exc:
+            res = {
+                "id": name,
+                "status": "failed",
+                "passed": False,
+                "errors": [f"Unhandled {type(exc).__name__}: {exc}"],
+            }
         results.append(res)
-        mark = "PASS" if res["passed"] else "FAIL"
+        status = res.get("status") or ("passed" if res.get("passed") else "failed")
+        mark = {"passed": "PASS", "unverified": "UNVERIFIED"}.get(str(status), "FAIL")
         print(f"  [{mark}] {name}")
-        if not res["passed"]:
+        if status != "passed":
             for err in res.get("errors", []):
                 print(f"         - {err}")
 
-    passed_count = sum(1 for r in results if r["passed"])
-    failed_count = len(results) - passed_count
-    verdict = "VERIFIED" if failed_count == 0 else "NOT_VERIFIED"
+    passed_count = sum(1 for r in results if r.get("status") == "passed")
+    failed_count = sum(1 for r in results if r.get("status") == "failed")
+    unverified_count = sum(1 for r in results if r.get("status") == "unverified")
+
+    if failed_count > 0:
+        verdict = "NOT_VERIFIED"
+        exit_code = 1
+    elif unverified_count > 0 or passed_count == 0:
+        verdict = "UNVERIFIED"
+        exit_code = 2
+    else:
+        verdict = "VERIFIED"
+        exit_code = 0
 
     report = {
         "finished_at": now_iso(),
@@ -817,44 +1255,75 @@ def cmd_run(run_dir: Path, only: list[str] | None, skip_unittest: bool) -> int:
         "executed": len(results),
         "passed": passed_count,
         "failed": failed_count,
+        "unverified": unverified_count,
         "skipped": skipped,
         "results": results,
     }
     write_json(evidence_dir / "report.json", report)
-
-    summary_lines = [
-        f"verdict: {verdict}",
-        f"executed: {len(results)} passed: {passed_count} failed: {failed_count} skipped: {len(skipped)}",
-        f"evidence: {evidence_dir / 'report.json'}",
-    ]
-    (evidence_dir / "summary.txt").write_text("\n".join(summary_lines) + "\n", encoding="utf-8")
-    print(f"VERDICT: {verdict} ({passed_count}/{len(results)} passed, {len(skipped)} skipped)")
+    write_summary(evidence_dir, verdict, len(results), passed_count, failed_count, unverified_count, len(skipped))
+    print(
+        f"VERDICT: {verdict} "
+        f"({passed_count}/{len(results)} passed, {failed_count} failed, "
+        f"{unverified_count} unverified, {len(skipped)} skipped)"
+    )
     print(f"EVIDENCE: {evidence_dir / 'report.json'}")
-    return 0 if failed_count == 0 else 1
+    return exit_code
 
 
 def cmd_cleanup(run_dir: Path) -> int:
+    manifest = load_manifest(run_dir)
     scratch = run_dir / "scratch"
-    pids_dir = scratch / "pids"
     evidence_dir = run_dir / "evidence"
+
+    if not manifest:
+        print(
+            f"CLEANUP REFUSED: {run_dir} has no valid {HARNESS_ID} manifest.json; nothing deleted.",
+            file=sys.stderr,
+        )
+        return 1
+
+    owner_token = str(manifest.get("scratch_token", ""))
+    if scratch.exists() and not scratch_owned_by_run(run_dir, manifest):
+        print(
+            f"CLEANUP REFUSED: {scratch} ownership token does not match manifest.json; nothing deleted.",
+            file=sys.stderr,
+        )
+        return 1
+
+    pids_dir = scratch / "pids"
     stopped: list[dict[str, object]] = []
     still_alive: list[int] = []
 
     if pids_dir.is_dir():
         for pid_file in sorted(pids_dir.glob("*.pid")):
             raw = pid_file.read_text(encoding="utf-8").strip()
-            if not raw.isdigit():
+            pid: int | None = None
+            file_token = owner_token
+            if raw.startswith("{"):
+                try:
+                    info = json.loads(raw)
+                    if isinstance(info, dict) and isinstance(info.get("pid"), int):
+                        pid = info["pid"]
+                        file_token = str(info.get("owner_token") or owner_token)
+                except json.JSONDecodeError:
+                    pid = None
+            elif raw.isdigit():
+                pid = int(raw)
+            if pid is None:
                 continue
-            pid = int(raw)
-            ok = stop_pid(pid)
-            stopped.append({"pid_file": pid_file.name, "pid": pid, "released": ok})
+            ok, action = stop_owned_pid(pid, file_token)
+            stopped.append({"pid_file": pid_file.name, "pid": pid, "action": action, "released": ok})
             if not ok:
                 still_alive.append(pid)
 
     if scratch.exists():
         shutil.rmtree(scratch)
 
-    evidence_files = sorted(str(p.relative_to(run_dir)) for p in evidence_dir.rglob("*") if p.is_file()) if evidence_dir.is_dir() else []
+    evidence_files = (
+        sorted(str(p.relative_to(run_dir)) for p in evidence_dir.rglob("*") if p.is_file())
+        if evidence_dir.is_dir()
+        else []
+    )
     print(f"CLEANUP: scratch_removed={not scratch.exists()} stopped_pids={len(stopped)} evidence_files={len(evidence_files)}")
     for item in evidence_files:
         print(f"  PRESERVED: {run_dir / item}")

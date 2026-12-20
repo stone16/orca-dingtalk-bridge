@@ -5,8 +5,8 @@ This directory is the maintained source for verifying the user-facing CLI behavi
 ## Baseline preconditions
 
 - Initialize a disposable run directory with `python3 -I .agents/skills/verify/scripts/verify.py init --run-dir "$RUN_DIR"`.
-- Run `python3 -I .agents/skills/verify/scripts/verify.py doctor --run-dir "$RUN_DIR"` and require `DOCTOR: HEALTHY (7/7 checks passed)`.
-- Confirm `orca` and `dws` resolve inside `$RUN_DIR/scratch/bin` and `ORCA_BRIDGE_STATE_DIR` resolves inside `$RUN_DIR/scratch/state`.
+- Run `python3 -I .agents/skills/verify/scripts/verify.py doctor --run-dir "$RUN_DIR"` and require `DOCTOR: HEALTHY (10/10 checks passed)`.
+- Confirm `orca`, `dws`, and `python3` resolve strictly inside `$RUN_DIR/scratch/bin` with matching ownership tokens and `ORCA_BRIDGE_STATE_DIR` resolves inside `$RUN_DIR/scratch/state`.
 - Never run verification against live Orca desktop, live DingTalk/`dws`, or `~/.orca-dingtalk-bridge`.
 
 ## Driving conventions
