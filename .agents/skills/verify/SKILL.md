@@ -16,7 +16,7 @@ Run isolated, repeatable, real-subprocess verification of `bridge.py start` and 
 
 ## Launch and isolation
 
-Initialize a disposable run workspace (defaults to `$(python3 -c 'import tempfile; print(tempfile.gettempdir())')/orca-dingtalk-bridge-verify/<run-id>/`, or pass `--run-dir` explicitly):
+Initialize a **fresh** disposable run workspace for each run (defaults to `$(python3 -c 'import tempfile; print(tempfile.gettempdir())')/orca-dingtalk-bridge-verify/<run-id>/`, or pass a new `--run-dir` explicitly; `init` atomically creates `manifest.json` with `O_CREAT | O_EXCL | O_NOFOLLOW` and refuses any existing manifest, symlink, or non-empty directory):
 
 ```sh
 RUN_DIR="/tmp/orca-dingtalk-bridge-verify/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"

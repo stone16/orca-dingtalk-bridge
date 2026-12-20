@@ -154,7 +154,7 @@ def now_iso() -> str:
 
 def make_run_dir(explicit: str | None) -> Path:
     if explicit:
-        return Path(explicit).expanduser().resolve()
+        return Path(os.path.abspath(os.path.expanduser(explicit)))
     stamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     return (DEFAULT_BASE_DIR / f"run-{stamp}-{os.getpid()}").resolve()
 
@@ -166,11 +166,11 @@ def write_json(path: Path, data: object) -> None:
 
 def load_manifest(run_dir: Path) -> dict[str, object] | None:
     manifest_path = run_dir / "manifest.json"
-    if not manifest_path.is_file():
+    if manifest_path.is_symlink() or not manifest_path.is_file():
         return None
     try:
         data = json.loads(manifest_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return None
     if not isinstance(data, dict) or data.get("harness") != HARNESS_ID:
         return None
@@ -256,30 +256,78 @@ def stop_owned_pid(pid: int, owner_token: str, *, home_dir: Path, tmp_dir: Path,
 
 
 def cmd_init(run_dir: Path) -> int:
-    scratch = run_dir / "scratch"
+    if run_dir.is_symlink():
+        print(
+            f"INIT REFUSED: {run_dir} is a symlink. Use a fresh --run-dir.",
+            file=sys.stderr,
+        )
+        return 1
+
     manifest_path = run_dir / "manifest.json"
-    existing_manifest = load_manifest(run_dir)
-    if manifest_path.exists() and existing_manifest is None:
+    if manifest_path.exists() or manifest_path.is_symlink():
         print(
-            f"INIT REFUSED: {manifest_path} already exists and is not owned by {HARNESS_ID}. "
-            "Use a fresh --run-dir.",
+            f"INIT REFUSED: {manifest_path} already exists. Use a fresh --run-dir for each run.",
             file=sys.stderr,
         )
         return 1
-    if run_dir.exists() and existing_manifest is None and any(run_dir.iterdir()):
+
+    if run_dir.exists():
+        if not run_dir.is_dir():
+            print(
+                f"INIT REFUSED: {run_dir} exists and is not a directory. Use a fresh --run-dir.",
+                file=sys.stderr,
+            )
+            return 1
+        if any(run_dir.iterdir()):
+            print(
+                f"INIT REFUSED: {run_dir} is not empty. Use a fresh --run-dir for each run.",
+                file=sys.stderr,
+            )
+            return 1
+    else:
+        run_dir.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.mkdir(run_dir, 0o700)
+        except FileExistsError:
+            print(
+                f"INIT REFUSED: {run_dir} was created concurrently. Use a fresh --run-dir.",
+                file=sys.stderr,
+            )
+            return 1
+
+    owner_token = uuid.uuid4().hex
+    scratch = run_dir / "scratch"
+    evidence_dir = run_dir / "evidence"
+    manifest = {
+        "harness": HARNESS_ID,
+        "schema_version": HARNESS_SCHEMA_VERSION,
+        "created_at": now_iso(),
+        "repo_root": str(REPO_ROOT),
+        "bridge_py": str(BRIDGE_PY),
+        "run_dir": str(run_dir),
+        "scratch_dir": str(scratch),
+        "evidence_dir": str(evidence_dir),
+        "scratch_token": owner_token,
+    }
+
+    # Atomically claim manifest.json with O_CREAT | O_EXCL | O_NOFOLLOW so concurrent
+    # or repeated init calls on the same run_dir never overwrite an existing manifest.
+    open_flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(manifest_path, open_flags, 0o600)
+    except (FileExistsError, OSError) as exc:
         print(
-            f"INIT REFUSED: {run_dir} is a non-empty directory not owned by {HARNESS_ID}. "
-            "Use a fresh --run-dir.",
+            f"INIT REFUSED: cannot exclusively create {manifest_path} ({exc}). "
+            "Use a fresh --run-dir for each run.",
             file=sys.stderr,
         )
         return 1
-    if scratch.exists() and not scratch_owned_by_run(run_dir, existing_manifest):
-        print(
-            f"INIT REFUSED: {scratch} already exists and is not owned by {HARNESS_ID}. "
-            "Use a fresh --run-dir.",
-            file=sys.stderr,
-        )
-        return 1
+
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        json.dump(manifest, handle, indent=2, ensure_ascii=False)
+        handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
 
     bindir = scratch / "bin"
     state_dir = scratch / "state"
@@ -287,24 +335,16 @@ def cmd_init(run_dir: Path) -> int:
     home_dir = scratch / "home"
     unittest_home_dir = scratch / "unittest-home"
     tmp_dir = scratch / "tmp"
-    evidence_dir = run_dir / "evidence"
 
-    for d in (bindir, state_dir, pids_dir, home_dir, unittest_home_dir, tmp_dir, evidence_dir):
-        d.mkdir(parents=True, exist_ok=True)
-    for d in (state_dir, home_dir, unittest_home_dir, tmp_dir):
-        d.chmod(0o700)
+    os.mkdir(scratch, 0o700)
+    os.mkdir(evidence_dir, 0o700)
+    for d in (bindir, state_dir, pids_dir, home_dir, unittest_home_dir, tmp_dir):
+        os.mkdir(d, 0o700)
 
-    # Clear stale verdict artifacts when re-initializing an owned run_dir.
-    for stale in ("report.json", "summary.txt"):
-        (evidence_dir / stale).unlink(missing_ok=True)
-
-    owner_token = uuid.uuid4().hex
     (scratch / ".verify-owner").write_text(owner_token + "\n", encoding="utf-8")
 
     python_exe = str(Path(sys.executable).resolve())
     python_shim = bindir / "python3"
-    if python_shim.exists() or python_shim.is_symlink():
-        python_shim.unlink()
     python_shim.symlink_to(python_exe)
 
     for name, template in (
@@ -319,18 +359,6 @@ def cmd_init(run_dir: Path) -> int:
         )
         target.chmod(0o700)
 
-    manifest = {
-        "harness": HARNESS_ID,
-        "schema_version": HARNESS_SCHEMA_VERSION,
-        "created_at": now_iso(),
-        "repo_root": str(REPO_ROOT),
-        "bridge_py": str(BRIDGE_PY),
-        "run_dir": str(run_dir),
-        "scratch_dir": str(scratch),
-        "evidence_dir": str(evidence_dir),
-        "scratch_token": owner_token,
-    }
-    write_json(run_dir / "manifest.json", manifest)
     print(f"RUN_DIR={run_dir}")
     return 0
 
